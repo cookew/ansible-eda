@@ -1,0 +1,84 @@
+- name: Gather hypervisor capacity and select optimal host
+  gather_facts: true
+  # hosts: kvm_hosts
+  hosts: svc-3.wcooke.me,linux-desktop.wcooke.me
+  vars:
+    # VM Requirements
+    req_vcpus: 4
+    req_ram_mb: 8192
+    req_disk_gb: 50
+    # storage_mount: "/var/lib/libvirt/images"
+    storage_mount: "/home"
+    # Safety margins & overcommit limits
+    max_vcpu_overcommit_ratio: 2.0
+    host_reserved_ram_mb: 4096
+  tasks:
+
+    - name: Get total allocated vCPUs of running VMs on host
+      become: true
+      changed_when: false
+      register: allocated_vcpus_cmd
+      ansible.builtin.shell: |
+        set -euo pipefail
+        virsh list --name --state-running | xargs -r -n1 virsh dominfo | awk '/^CPU\(s\):/ {sum += $2} END {print sum+0}'
+
+    - name: Calculate available resources and eligibility for this host
+      become: true
+      delegate_to: localhost
+      ansible.builtin.set_fact:
+        current_vcpus: "{{ allocated_vcpus_cmd.stdout | int }}"
+        host_free_disk_gb: >-
+          {{
+            (ansible_facts['mounts']
+             | selectattr('mount', 'equalto', storage_mount)
+             | map(attribute='size_available')
+             | first | default(0) / 1073741824) | int
+          }}
+        host_free_ram_mb: "{{ (ansible_facts['memfree_mb'] + ansible_facts['memory_mb'].nocache.free - ansible_facts['memfree_mb']) | int }}"
+        # Note: ansible_memory_mb.nocache.free accounts for reclaimable page cache/buffers
+        max_allowed_vcpus: "{{ (ansible_facts['processor_vcpus'] * max_vcpu_overcommit_ratio) | int }}"
+        usable_ram_mb: "{{ (ansible_facts['memory_mb'].nocache.free - host_reserved_ram_mb) | int }}"
+
+    - name: Determine if host meets requirements and calculate placement score
+      become: true
+      delegate_to: localhost
+      ansible.builtin.set_fact:
+        host_eligible: >-
+          {{
+            (usable_ram_mb | int >= req_ram_mb) and
+            (host_free_disk_gb | int >= req_disk_gb) and
+            ((current_vcpus | int + req_vcpus) <= max_allowed_vcpus | int)
+          }}
+        # Score prioritizes hosts with the most remaining free RAM (spread strategy)
+        # To pack VMs onto fewer hosts instead (bin-packing), invert the score (e.g., 1000000 - usable_ram_mb)
+        host_score: "{{ usable_ram_mb | int }}"
+
+    - name: Select winning host on localhost # noqa: run-once[task]
+      delegate_to: localhost
+      run_once: true
+      block:
+
+        - name: Filter and sort eligible hosts by highest score
+          ansible.builtin.set_fact:
+            eligible_hosts: >-
+              {{
+                ansible_play_hosts_all
+                | map('extract', hostvars)
+                | selectattr('host_eligible', 'equalto', true)
+                | sort(attribute='host_score', reverse=true)
+                | map(attribute='inventory_hostname')
+                | list
+              }}
+
+        - name: Fail if no hypervisor has sufficient CPU, RAM, or Storage
+          when: eligible_hosts | length == 0
+          ansible.builtin.fail:
+            msg: "No KVM host meets requirements ({{ req_vcpus }} vCPU, {{ req_ram_mb }}MB RAM, {{ req_disk_gb }}GB Disk)."
+
+        - name: Set target hypervisor fact
+          ansible.builtin.set_fact:
+            target_kvm_host: "{{ eligible_hosts[0] }}"
+
+        - name: Display scheduling decision
+          ansible.builtin.debug:
+            msg: "Selected host '{{ target_kvm_host }}' (Usable RAM: {{ hostvars[target_kvm_host]['usable_ram_mb'] }}MB, Free Disk: {{ hostvars[target_kvm_host]['host_free_disk_gb'] }}GB)"
