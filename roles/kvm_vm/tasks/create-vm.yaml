@@ -1,0 +1,198 @@
+# - name: Provision a Secure Boot UEFI libvirt VM with flexible disks and networks
+#   become: true
+#   hosts: kvm_hosts
+#   vars:
+#     vm_memory_mb: 4096
+#     vm_name: pxe-https-01
+#     vm_storage_dir: /home/kvm
+#     vm_vcpus: 2
+
+#     # Define 1 or more disks per VM
+#     vm_disks:
+#       - name: "{{ vm_name }}-os"
+#         bus: virtio
+#         format: qcow2
+#         size_gb: 30
+#       - name: "{{ vm_name }}-data"
+#         bus: virtio
+#         format: qcow2
+#         size_gb: 100
+
+#     # Define 1 or more networks per VM (supports Linux bridges, libvirt networks, MACs, etc.)
+#     # Note: Place the PXE/HTTPS provisioning NIC first so UEFI network boot tries it first.
+#     vm_networks:
+#       - bridge: br0
+#         model: virtio
+#       - bridge: br1
+#         model: virtio
+
+#     # Ubuntu OVMF 4M Secure Boot binaries
+#     kvm_host_ovmf_base_vars_path: /usr/share/OVMF/OVMF_VARS_4M.ms.fd
+#     kvm_host_ovmf_code_path: /usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+
+#     # Custom TLS CA & generated NVRAM paths
+#     kvm_host_custom_ovmf_vars_template: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/custom_OVMF_VARS_4M.fd"
+#     tls_ca_cert_path: /etc/ssl/certs/custom-pxe-ca.pem
+#     tls_ca_owner_guid: 77fa9abd-0359-4d32-bd60-28f4e78f784b
+#     vm_nvram_path: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/{{ kvm_vm_name }}_VARS.fd"
+#   tasks:
+
+# - name: Ensure required virtualization and firmware packages are installed
+#   delegate_to: "{{ kvm_vm_host }}"
+#   ansible.builtin.apt:
+#     name:
+#       - libvirt-daemon-system
+#       - ovmf
+#       - python3-libvirt
+#       - python3-lxml
+#       - python3-virt-firmware
+#       - qemu-utils
+#       - virtinst
+#     state: present
+#     update_cache: true
+
+- name: List existing VMs
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  register: kvm_vm_check
+  community.libvirt.virt:
+    command: list_vms
+    uri: qemu:///system
+
+- name: Fail if VM already exists
+  become: false
+  delegate_to: localhost
+  when:
+    - kvm_vm_check.list_vms is defined
+    - kvm_vm_name in kvm_vm_check.list_vms
+  ansible.builtin.fail:
+    msg: "VM '{{ kvm_vm_name }}' already exists on host '{{ kvm_vm_host }}'."
+
+- name: Fail if VM directory already exists
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  failed_when: kvm_vm_dir_check.stat.exists
+  register: kvm_vm_dir_check
+  ansible.builtin.stat:
+    path: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}"
+
+- name: Create VM storage directory exists
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  ansible.builtin.file:
+    mode: '0755'
+    path: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}"
+    state: directory
+
+- name: Copy custom TLS CA certificate to the VM host
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  ansible.builtin.copy:
+    dest: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/pxe-ca.pem"
+    mode: '0644'
+    src: "{{ tls_ca_cert_path }}"
+
+- name: Verify custom TLS CA certificate exists
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  failed_when: not kvm_vm_ca_cert.stat.exists
+  register: kvm_vm_ca_cert
+  ansible.builtin.stat:
+    path: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/pxe-ca.pem"
+
+- name: Build custom OVMF_VARS template with enrolled TLS CA certificate
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  ansible.builtin.command:
+    cmd: >
+      virt-fw-vars
+      --input {{ kvm_host_ovmf_base_vars_path }}
+      --output {{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/OVMF_VARS_4M.fd
+      --secure-boot
+      --set-tls-ca {{ tls_ca_owner_guid }} {{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/pxe-ca.pem
+    creates: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/OVMF_VARS_4M.fd"
+
+- name: Create disk images for all configured disks
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  loop: "{{ kvm_vm_disks }}"
+  loop_control:
+    label: "{{ kvm_vm_disk.name }}"
+    loop_var: kvm_vm_disk
+  ansible.builtin.command:
+    cmd: >-
+      qemu-img create -f {{ kvm_vm_disk.format | default('qcow2') }}
+      {{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/{{ kvm_vm_disk.name }}.{{ kvm_vm_disk.format | default('qcow2') }}
+      {{ kvm_vm_disk.size_gb }}G
+    creates: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/{{ kvm_vm_disk.name }}.{{ kvm_vm_disk.format | default('qcow2') }}"
+
+- name: Build formatted disk list for virt_install
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  loop: "{{ kvm_vm_disks }}"
+  loop_control:
+    loop_var: kvm_vm_disk
+  vars:
+    kvm_vm_disk_entry:
+      bus: "{{ kvm_vm_disk.bus | default('virtio') }}"
+      cache: "{{ kvm_vm_disk.cache | default('writethrough') }}"
+      format: "{{ kvm_vm_disk.format | default('qcow2') }}"
+      path: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/{{ kvm_vm_disk.name }}.{{ kvm_vm_disk.format | default('qcow2') }}"
+  ansible.builtin.set_fact:
+    kvm_vm_formatted_disks: "{{ kvm_vm_formatted_disks | default([]) + [kvm_vm_disk_entry] }}"
+
+- name: Create and start the VM
+  become: false
+  delegate_to: "{{ kvm_vm_host }}"
+  community.libvirt.virt_install:
+    arch: "{{ kvm.arch | default('none') }}"
+    audio: "{{ kvm.audio | default('none') }}"
+    audio_devices: "{{ kvm.audio_devices | default('none') }}"
+    autostart: "{{ kvm.autostart | default(true) }}"
+    blkiotune: "{{ kvm.blkiotune | default('none') }}"
+    boot: "{{ kvm.boot | default('network,hd') }}"
+    boot_opts:
+      # dev:
+      #   - network
+      #   - hd
+      loader: "{{ kvm_host_ovmf_code_path }}"
+      loader_ro: true
+      loader_secure: true
+      loader_type: "pflash"
+      nvram: "{{ vm_nvram_path }}"
+      nvram_template: "{{ kvm_host_storage_dir }}/{{ kvm_vm_name }}/OVMF_VARS_4M.fd"
+    cpu: "{{ kvm.cpu | default('none') }}"
+    cputune: "{{ kvm.cputune | default('none') }}"
+    disks: "{{ kvm_vm_formatted_disks }}"
+    events: "{{ kvm.events | default('none') }}"
+    extra_args: "{{ kvm.extra_args | default('none') }}"
+    features:
+      smm:
+        state: "on"
+    # graphics:
+    #   listen: 127.0.0.1
+    #   type: vnc
+    input: "{{ kvm.input | default('none') }}"
+    input_devices: "{{ kvm.input_devices | default('none') }}"
+    install:
+      bootdev: network
+    location: "{{ kvm.location | default('none') }}"
+    memory: "{{ kvm.memory_mb }}"
+    memorybacking:
+      hugepages: "{{ kvm.memorybacking.hugepages | default('none') }}"
+      locked: "{{ kvm.memorybacking.locked | default(true) }}"
+      nosharepages: "{{ kvm.memorybacking.nosharepages | default(true) }}"
+    name: "{{ kvm_vm_name }}"
+    networks: "{{ kvm.networks }}"
+    noautoconsole: true
+    osinfo:
+      detect: true
+      require: false
+    pxe: true
+    state: present
+    sound: "{{ kvm.sound | default('none') }}"
+    sound_devices: "{{ kvm.sound_devices | default('none') }}"
+    tpm: "{{ kvm.tpm | default('none') }}"
+    uri: qemu:///system
+    vcpus: "{{ kvm.vcpus }}"
+    video: "{{ kvm.video | default('none') }}"

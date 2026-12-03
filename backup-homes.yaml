@@ -1,0 +1,147 @@
+- name: Backup Linux directories with GFS retention
+  become: true
+  hosts: all
+  vars:
+    backup_server: "backup.wcooke.me"
+    backup_base_dir: "/var/backups/homes"
+    today: "{{ ansible_date_time.date }}"                 # YYYY-MM-DD
+    day_of_week: "{{ ansible_date_time.weekday_number }}" # 0 = Sunday
+    day_of_month: "{{ ansible_date_time.day }}"           # 01-31
+    backup_source_dir: "/home" # no trailing slash
+
+  tasks:
+    # noqa: run-once[task]
+    - name: Ensure rsync is installed on backup server
+      delegate_to: "{{ backup_server }}"
+      run_once: true
+      ansible.builtin.package:
+        name: rsync
+        state: present
+
+    - name: Ensure rsync is installed on source hosts
+      ansible.builtin.package:
+        name: rsync
+        state: present
+
+    - name: Ensure backup server allows rsync to write arbitrary SELinux contexts
+      delegate_to: "{{ backup_server }}"
+      when:
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      ansible.posix.seboolean:
+        name: rsync_full_access
+        persistent: true
+        state: true
+
+    - name: Set host backup paths and reset state variables
+      ansible.builtin.set_fact:
+        daily_dest: "{{ backup_base_dir }}/{{ inventory_hostname }}/daily/{{ today }}"
+        host_backup_root: "{{ backup_base_dir }}/{{ inventory_hostname }}"
+        latest_link: "{{ backup_base_dir }}/{{ inventory_hostname }}/latest"
+        staging_dest: "{{ backup_base_dir }}/{{ inventory_hostname }}/daily/.incomplete-{{ today }}"
+        expired_snapshots: []
+
+    - name: Ensure backup tier directories exist on backup server
+      delegate_to: "{{ backup_server }}"
+      loop:
+        - daily
+        - weekly
+        - monthly
+      loop_control:
+        label: "{{ periodicity }}"
+        loop_var: periodicity
+      ansible.builtin.file:
+        mode: "0700"
+        path: "{{ host_backup_root }}/{{ periodicity }}"
+        state: directory
+
+    - name: Pull source directories into atomic staging folder
+      delegate_to: "{{ backup_server }}"
+      ansible.posix.synchronize:
+        archive: true
+        delete: true
+        dest: "{{ staging_dest }}/"
+        mode: pull
+        rsync_opts:
+          - "--acls"
+          - "--link-dest={{ latest_link }}"
+          - "--numeric-ids"
+          - "--sparse"
+          - "--xattrs"
+        src: "{{ backup_source_dir }}/"
+
+    - name: Remove existing target directory if re-running same day
+      delegate_to: "{{ backup_server }}"
+      ansible.builtin.file:
+        path: "{{ daily_dest }}"
+        state: absent
+
+    - name: Atomically promote staging folder to final dated snapshot
+      delegate_to: "{{ backup_server }}"
+      ansible.builtin.command:
+        cmd: "mv {{ staging_dest }} {{ daily_dest }}"
+        creates: "{{ daily_dest }}"
+        removes: "{{ staging_dest }}"
+
+    - name: Update 'latest' symlink to today's backup
+      delegate_to: "{{ backup_server }}"
+      ansible.builtin.file:
+        dest: "{{ latest_link }}"
+        force: true
+        src: "{{ daily_dest }}"
+        state: link
+
+    # --- Tier Promotion (Weekly & Monthly) ---
+    - name: Promote Sunday backup to weekly tier (hard-linked clone)
+      delegate_to: "{{ backup_server }}"
+      when: day_of_week == "0"
+      ansible.builtin.command:
+        cmd: "cp -al {{ daily_dest }} {{ host_backup_root }}/weekly/{{ today }}"
+        creates: "{{ host_backup_root }}/weekly/{{ today }}"
+
+    - name: Promote 1st-of-month backup to monthly tier (hard-linked clone)
+      delegate_to: "{{ backup_server }}"
+      when: day_of_month == "01"
+      ansible.builtin.command:
+        cmd: "cp -al {{ daily_dest }} {{ host_backup_root }}/monthly/{{ today }}"
+        creates: "{{ host_backup_root }}/monthly/{{ today }}"
+
+    # --- Retention Cleanup (7 Daily, 4 Weekly, 3 Monthly) ---
+    - name: Find existing backup snapshots across all tiers
+      delegate_to: "{{ backup_server }}"
+      loop:
+        - { tier: "daily", keep: 7 }
+        - { tier: "weekly", keep: 4 }
+        - { tier: "monthly", keep: 3 }
+      loop_control:
+        label: "{{ tier_config.tier }}"
+        loop_var: tier_config
+      register: found_snapshots
+      ansible.builtin.find:
+        file_type: directory
+        paths: "{{ host_backup_root }}/{{ tier_config.tier }}"
+        patterns: "????-??-??"
+
+    - name: Build list of expired snapshot paths
+      loop: "{{ found_snapshots.results }}"
+      loop_control:
+        label: "{{ tier_result.tier_config.tier }}"
+        loop_var: tier_result
+      ansible.builtin.set_fact:
+        expired_snapshots: >-
+          {{
+            (expired_snapshots | default([])) +
+            (
+              (tier_result.files | sort(attribute='path'))[:-(tier_result.tier_config.keep)]
+              | map(attribute='path')
+              | list
+            )
+          }}
+
+    - name: Delete expired backup snapshots
+      delegate_to: "{{ backup_server }}"
+      loop: "{{ expired_snapshots | default([]) }}"
+      loop_control:
+        loop_var: snapshot_path
+      ansible.builtin.file:
+        path: "{{ snapshot_path }}"
+        state: absent

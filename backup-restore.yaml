@@ -1,0 +1,70 @@
+- name: Restore directories from a specific snapshot
+  become: true
+  hosts: all
+  vars:
+    backup_server: "backup.wcooke.me"
+    backup_base_dir: "/var/backups/homes"  # no trailing slash
+    restore_dest_dir: "/home"  # no trailing slash
+    # Required CLI variables (passed via -e):
+    # restore_tier: "daily" | "weekly" | "monthly"
+    # restore_date: "YYYY-MM-DD"
+    # Optional CLI variables:
+    # restore_subpath: ""          # e.g., "jdoe/" to restore a single user
+    # delete_extra_files: false    # Set to true for an exact mirror (deletes newer files on target)
+
+  pre_tasks:
+    - name: Prevent accidental multi-host restore
+      ansible.builtin.assert:
+        fail_msg: "Safety abort: You must target a single host using '--limit <hostname>'."
+        that:
+          - ansible_play_hosts | length == 1
+
+    - name: Validate required restore variables
+      ansible.builtin.assert:
+        fail_msg: >-
+          You must specify '-e restore_tier=<daily|weekly|monthly>' and
+          '-e restore_date=YYYY-MM-DD'.
+        that:
+          - restore_tier is defined
+          - restore_tier in ['daily', 'weekly', 'monthly']
+          - restore_date is defined
+          - restore_date is match('^\d{4}-\d{2}-\d{2}$')
+
+    - name: Set restore source and destination paths
+      ansible.builtin.set_fact:
+        restore_dest: "{{ restore_dest_dir }}/{{ restore_subpath | default('') }}"
+        snapshot_src: >-
+          {{ backup_base_dir }}/{{ inventory_hostname }}/{{ restore_tier }}/{{ restore_date }}/{{ restore_subpath | default('') }}
+
+    - name: Verify requested snapshot exists on backup server
+      delegate_to: "{{ backup_server }}"
+      register: snapshot_stat
+      ansible.builtin.stat:
+        path: "{{ snapshot_src }}"
+
+    - name: Abort if snapshot path does not exist
+      ansible.builtin.assert:
+        fail_msg: "Snapshot not found on {{ backup_server }} at {{ snapshot_src }}"
+        that:
+          - snapshot_stat.stat.exists
+          - snapshot_stat.stat.isdir
+
+  tasks:
+    - name: Ensure rsync is installed on target host
+      ansible.builtin.package:
+        name: rsync
+        state: present
+
+    - name: Push snapshot from backup server to target host
+      delegate_to: "{{ backup_server }}"
+      ansible.posix.synchronize:
+        archive: true
+        delete: "{{ delete_extra_files | default(false) | bool }}"
+        dest: "{{ restore_dest }}"
+        mode: push
+        rsync_opts:
+          - "--acls"
+          - "--numeric-ids"
+          - "--sparse"
+          - "--xattrs"
+        src: "{{ snapshot_src }}"
